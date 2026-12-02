@@ -1,0 +1,273 @@
+#!/usr/bin/env bash
+# Root-owned scoped helper for updating /etc/mech/ethercat.conf from Mech-Studio Patchbay
+# Strictly validates all arguments, protects default-route/IP/bridge/VLAN management NICs,
+# atomically updates /etc/mech/ethercat.conf, runs tune-ethercat-nic, and restarts mech-ethercat.
+export PATH="/usr/sbin:/usr/bin:/sbin:/bin"
+IFS=$' \t\n'
+set -euo pipefail
+umask 022
+
+CONF_PATH="/etc/mech/ethercat.conf"
+TEST_CONF_REQ=""
+NEW_IFACE=""
+NEW_CURRENT=""
+NEW_STEPS=""
+NO_RESTART=0
+SELFTEST=0
+
+while [ "$#" -gt 0 ]; do
+    case "$1" in
+        --selftest)
+            SELFTEST=1
+            shift
+            ;;
+        --iface)
+            [ "$#" -ge 2 ] || { echo "[apply-ethercat-conf] ERROR: Missing value for --iface" >&2; exit 2; }
+            NEW_IFACE="${2:-}"
+            shift 2
+            ;;
+        --current-ma)
+            [ "$#" -ge 2 ] || { echo "[apply-ethercat-conf] ERROR: Missing value for --current-ma" >&2; exit 2; }
+            NEW_CURRENT="${2:-}"
+            shift 2
+            ;;
+        --steps-per-rev)
+            [ "$#" -ge 2 ] || { echo "[apply-ethercat-conf] ERROR: Missing value for --steps-per-rev" >&2; exit 2; }
+            NEW_STEPS="${2:-}"
+            shift 2
+            ;;
+        --no-restart)
+            NO_RESTART=1
+            shift
+            ;;
+        --test-conf)
+            [ "$#" -ge 2 ] || { echo "[apply-ethercat-conf] ERROR: Missing value for --test-conf" >&2; exit 2; }
+            TEST_CONF_REQ="${2:-}"
+            shift 2
+            ;;
+        *)
+            echo "[apply-ethercat-conf] ERROR: Unknown argument: $1" >&2
+            exit 2
+            ;;
+    esac
+done
+
+if [ -n "$TEST_CONF_REQ" ]; then
+    CUR_UID="$(id -u)"
+    if [ "$CUR_UID" -eq 0 ] || [ "$SELFTEST" -ne 1 ]; then
+        echo "[apply-ethercat-conf] ERROR: --test-conf is forbidden in production / root mode" >&2
+        exit 2
+    fi
+    T_DIR="$(dirname "$TEST_CONF_REQ")"
+    if [ ! -d "$T_DIR" ] || [ -L "$T_DIR" ] || [ -L "$TEST_CONF_REQ" ]; then
+        echo "[apply-ethercat-conf] ERROR: --test-conf directory must be a non-symlink directory" >&2
+        exit 2
+    fi
+    DIR_UID="$(stat -c '%u' "$T_DIR" 2>/dev/null || echo -1)"
+    if [ "$DIR_UID" != "$CUR_UID" ]; then
+        echo "[apply-ethercat-conf] ERROR: --test-conf directory not owned by current user" >&2
+        exit 2
+    fi
+    CONF_PATH="$TEST_CONF_REQ"
+fi
+
+validate_and_apply() {
+    local target_conf="$1"
+    local req_iface="$2"
+    local req_cur="$3"
+    local req_steps="$4"
+    local route_file="${5:-/proc/net/route}"
+    local sys_net="${6:-/sys/class/net}"
+    local inet6_file="${7:-/proc/net/if_inet6}"
+    local ipv6_route_file="${8:-/proc/net/ipv6_route}"
+    local vlan_file="${9:-/proc/net/vlan/config}"
+    local is_mock="${10:-0}"
+
+    if [ -n "$req_iface" ]; then
+        if ! printf '%s' "$req_iface" | grep -Eq '^[A-Za-z0-9_-]{1,15}$'; then
+            echo "[apply-ethercat-conf] ERROR: Invalid or VLAN interface identifier '$req_iface'" >&2
+            return 2
+        fi
+        case "$req_iface" in
+            lo|wlan*|wlp*|wlo*|wlx*|wifi*|wwan*|wwp*|docker*|br*|veth*|virbr*|wg*|mech*|tun*|tap*|sit*|ip6tnl*|tailscale*|zt*|bond*|dummy*|can*)
+                echo "[apply-ethercat-conf] ERROR: Forbidden wireless/virtual/loopback interface '$req_iface'" >&2
+                return 2
+                ;;
+            enx*)
+                if [ "${MECH_ALLOW_USB_ECAT:-0}" != "1" ]; then
+                    echo "[apply-ethercat-conf] ERROR: Refusing USB Ethernet interface '$req_iface'" >&2
+                    return 2
+                fi
+                ;;
+            auto|AUTO|none|NONE)
+                req_iface="$(printf '%s' "$req_iface" | tr '[:upper:]' '[:lower:]')"
+                ;;
+            *)
+                if [ -r "$route_file" ] && awk '$2 == "00000000" { print $1 }' "$route_file" | grep -Fxq "$req_iface"; then
+                    echo "[apply-ethercat-conf] ERROR: Refusing default-route management NIC '$req_iface'" >&2
+                    return 2
+                fi
+                if [ -r "$ipv6_route_file" ] && awk '$1 == "00000000000000000000000000000000" && $2 == "00" { print $10 }' "$ipv6_route_file" | grep -Fxq "$req_iface"; then
+                    echo "[apply-ethercat-conf] ERROR: Refusing IPv6 default-route management NIC '$req_iface'" >&2
+                    return 2
+                fi
+                if [ -r "$inet6_file" ] && awk 'tolower($4) != "20" { print $6 }' "$inet6_file" | grep -Fxq "$req_iface"; then
+                    echo "[apply-ethercat-conf] ERROR: Refusing IPv6-addressed NIC '$req_iface'" >&2
+                    return 2
+                fi
+                if [ -r "$vlan_file" ] && awk -F'|' 'NF >= 3 { gsub(/^[[:space:]]+|[[:space:]]+$/, "", $3); print $3 }' "$vlan_file" | grep -Fxq "$req_iface"; then
+                    echo "[apply-ethercat-conf] ERROR: Refusing VLAN trunk parent NIC '$req_iface'" >&2
+                    return 2
+                fi
+                if [ -d "$sys_net/$req_iface" ]; then
+                    if [ -e "$sys_net/$req_iface/wireless" ] || [ -e "$sys_net/$req_iface/phy80211" ] || \
+                       [ -e "$sys_net/$req_iface/bridge" ] || [ -e "$sys_net/$req_iface/tun_flags" ] || \
+                       [ -e "$sys_net/$req_iface/master" ] || [ -e "$sys_net/$req_iface/brport" ] || \
+                       [ ! -e "$sys_net/$req_iface/device" ]; then
+                        echo "[apply-ethercat-conf] ERROR: Refusing bridge/bond/virtual/wireless NIC '$req_iface'" >&2
+                        return 2
+                    fi
+                    local up
+                    for up in "$sys_net/$req_iface"/upper_*; do
+                        if [ -e "$up" ]; then
+                            echo "[apply-ethercat-conf] ERROR: Refusing NIC '$req_iface' with attached upper interface" >&2
+                            return 2
+                        fi
+                    done
+                    if [ "${MECH_ALLOW_USB_ECAT:-0}" != "1" ]; then
+                        local dev_link=""
+                        if [ -L "$sys_net/$req_iface/device" ]; then
+                            dev_link="$(readlink "$sys_net/$req_iface/device" 2>/dev/null || true)"
+                        fi
+                        if printf '%s' "$dev_link" | grep -Eiq '(^|/)usb[0-9]|/usb/' || [ -e "$sys_net/$req_iface/device/bInterfaceClass" ]; then
+                            echo "[apply-ethercat-conf] ERROR: Refusing USB-backed NIC '$req_iface' for deterministic 1kHz EtherCAT" >&2
+                            return 2
+                        fi
+                    fi
+                fi
+                if [ "$is_mock" -eq 0 ] && command -v ip >/dev/null 2>&1; then
+                    if [ -n "$(ip -4 -o addr show dev "$req_iface" 2>/dev/null)" ]; then
+                        echo "[apply-ethercat-conf] ERROR: Refusing IPv4-addressed management NIC '$req_iface'" >&2
+                        return 2
+                    fi
+                fi
+                ;;
+        esac
+    fi
+
+    if [ -n "$req_cur" ]; then
+        if ! printf '%s' "$req_cur" | grep -Eq '^[0-9]{1,5}$' || [ "$req_cur" -gt 6000 ]; then
+            echo "[apply-ethercat-conf] ERROR: Invalid MECH_ECAT_MOTOR_CURRENT_MA '$req_cur' (expected 0..6000)" >&2
+            return 2
+        fi
+    fi
+
+    if [ -n "$req_steps" ]; then
+        if ! printf '%s' "$req_steps" | grep -Eq '^[0-9]{1,8}$' || [ "$req_steps" -gt 10000000 ]; then
+            echo "[apply-ethercat-conf] ERROR: Invalid MECH_ECAT_STEPS_PER_REV '$req_steps'" >&2
+            return 2
+        fi
+    fi
+
+    local dir
+    dir="$(dirname "$target_conf")"
+    mkdir -p "$dir"
+    if [ -L "$dir" ] || [ -L "$target_conf" ]; then
+        echo "[apply-ethercat-conf] ERROR: Symlink target refused for '$target_conf'" >&2
+        return 2
+    fi
+    local tmp="${target_conf}.tmp.$$"
+    rm -f "$tmp"
+
+    if [ -f "$target_conf" ]; then
+        cp -f "$target_conf" "$tmp"
+    else
+        cat > "$tmp" <<'EOF'
+# /etc/mech/ethercat.conf — Mech-EtherCAT CiA 402 Master Sidecar Config (FHS v1.2)
+MECH_ECAT_IFACE=auto
+MECH_ECAT_CYCLE_US=1000
+MECH_ECAT_MOTOR_CURRENT_MA=1500
+MECH_ECAT_STEPS_PER_REV=0
+MECH_SHM_PATH=/dev/shm/mech_gvl
+MECH_ECAT_STUDIO_TIMEOUT_MS=250
+MECH_ECAT_SHM_LEASE_MS=250
+EOF
+    fi
+
+    upsert_kv() {
+        local key="$1"
+        local val="$2"
+        local file="$3"
+        if grep -Eq "^[[:space:]]*${key}=" "$file"; then
+            sed -i "s|^[[:space:]]*${key}=.*|${key}=${val}|" "$file"
+        else
+            printf '\n%s=%s\n' "$key" "$val" >> "$file"
+        fi
+    }
+
+    [ -n "$req_iface" ] && upsert_kv "MECH_ECAT_IFACE" "$req_iface" "$tmp"
+    [ -n "$req_cur" ]   && upsert_kv "MECH_ECAT_MOTOR_CURRENT_MA" "$req_cur" "$tmp"
+    [ -n "$req_steps" ] && upsert_kv "MECH_ECAT_STEPS_PER_REV" "$req_steps" "$tmp"
+
+    chmod 0644 "$tmp"
+    mv -f "$tmp" "$target_conf"
+    return 0
+}
+
+if [ "$SELFTEST" -eq 1 ]; then
+    TDIR="$(mktemp -d /tmp/apply-ecat-conf.XXXXXX)"
+    trap 'rm -rf "$TDIR"' EXIT
+    TCONF="${TEST_CONF_REQ:-$TDIR/ethercat.conf}"
+    TROUTE="$TDIR/route"
+    TSYS="$TDIR/sys_net"
+    TINET6="$TDIR/if_inet6"
+    TVLAN="$TDIR/vlan_config"
+    mkdir -p "$TSYS/enp8s0/device" "$TSYS/enp2s0/device" "$TSYS/enp2s0/brport" "$TSYS/enp3s0/device" "$TSYS/enp3s0/upper_vlan10" "$TSYS/enp4s0/device" "$TSYS/enp5s0/device"
+    printf 'Iface\tDestination\tGateway\nenp6s0\t00000000\t0101A8C0\n' > "$TROUTE"
+    printf 'fe80000000000000021122fffe334455 08 40 20 80 enp8s0\n20010db8000000010000000000000010 05 40 00 80 enp5s0\n' > "$TINET6"
+    printf 'VLAN Dev name | VLAN ID\nenp4s0.10 | 10 | enp4s0\n' > "$TVLAN"
+
+    validate_and_apply "$TCONF" "enp8s0" "3800" "10000" "$TROUTE" "$TSYS" "$TINET6" "" "$TVLAN" 1
+    grep -Fxq "MECH_ECAT_IFACE=enp8s0" "$TCONF"
+    grep -Fxq "MECH_ECAT_MOTOR_CURRENT_MA=3800" "$TCONF"
+    grep -Fxq "MECH_ECAT_STEPS_PER_REV=10000" "$TCONF"
+
+    validate_and_apply "$TCONF" "auto" "2200" "0" "$TROUTE" "$TSYS" "$TINET6" "" "$TVLAN" 1
+    grep -Fxq "MECH_ECAT_IFACE=auto" "$TCONF"
+    grep -Fxq "MECH_ECAT_MOTOR_CURRENT_MA=2200" "$TCONF"
+
+    # Must reject default-route gateway, wireless, bridge/VLAN/IPv6, shell metachars, and >6000 mA
+    if validate_and_apply "$TCONF" "enp6s0" "1500" "10000" "$TROUTE" "$TSYS" "$TINET6" "" "$TVLAN" 1 2>/dev/null; then exit 1; fi
+    if validate_and_apply "$TCONF" "enp2s0" "1500" "10000" "$TROUTE" "$TSYS" "$TINET6" "" "$TVLAN" 1 2>/dev/null; then exit 1; fi
+    if validate_and_apply "$TCONF" "enp3s0" "1500" "10000" "$TROUTE" "$TSYS" "$TINET6" "" "$TVLAN" 1 2>/dev/null; then exit 1; fi
+    if validate_and_apply "$TCONF" "enp4s0" "1500" "10000" "$TROUTE" "$TSYS" "$TINET6" "" "$TVLAN" 1 2>/dev/null; then exit 1; fi
+    if validate_and_apply "$TCONF" "enp5s0" "1500" "10000" "$TROUTE" "$TSYS" "$TINET6" "" "$TVLAN" 1 2>/dev/null; then exit 1; fi
+    if validate_and_apply "$TCONF" "zt0"    "1500" "10000" "$TROUTE" "$TSYS" "$TINET6" "" "$TVLAN" 1 2>/dev/null; then exit 1; fi
+    if validate_and_apply "$TCONF" "wlp2s0" "1500" "10000" "$TROUTE" "$TSYS" "$TINET6" "" "$TVLAN" 1 2>/dev/null; then exit 1; fi
+    if validate_and_apply "$TCONF" "enx00e04c" "1500" "10000" "$TROUTE" "$TSYS" "$TINET6" "" "$TVLAN" 1 2>/dev/null; then exit 1; fi
+    mkdir -p "$TSYS/pci0000:00/usb1/1-2:1.0" "$TSYS/enp0s20u2"
+    ln -s "../pci0000:00/usb1/1-2:1.0" "$TSYS/enp0s20u2/device"
+    if validate_and_apply "$TCONF" "enp0s20u2" "1500" "10000" "$TROUTE" "$TSYS" "$TINET6" "" "$TVLAN" 1 2>/dev/null; then exit 1; fi
+    if validate_and_apply "$TCONF" "bad;rm" "1500" "10000" "$TROUTE" "$TSYS" "$TINET6" "" "$TVLAN" 1 2>/dev/null; then exit 1; fi
+    if validate_and_apply "$TCONF" "enp8s0" "9999" "10000" "$TROUTE" "$TSYS" "$TINET6" "" "$TVLAN" 1 2>/dev/null; then exit 1; fi
+
+    echo "[PASS] apply-ethercat-conf --selftest verified atomic update & gateway/bridge/VLAN/IPv6/bounds rejection."
+    exit 0
+fi
+
+if [ "$CONF_PATH" != "/etc/mech/ethercat.conf" ]; then
+    echo "[apply-ethercat-conf] ERROR: Disallowed config path '$CONF_PATH'" >&2
+    exit 2
+fi
+
+validate_and_apply "$CONF_PATH" "$NEW_IFACE" "$NEW_CURRENT" "$NEW_STEPS" "/proc/net/route" "/sys/class/net" "/proc/net/if_inet6" "/proc/net/ipv6_route" "/proc/net/vlan/config" 0
+
+if [ -x /usr/lib/mech/mech-ethercat/libexec/tune-ethercat-nic ]; then
+    /usr/lib/mech/mech-ethercat/libexec/tune-ethercat-nic /etc/mech/ethercat.conf >/dev/null 2>&1 || true
+fi
+if [ "$NO_RESTART" -eq 0 ] && [ -d /run/systemd/system ]; then
+    systemctl restart mech-ethercat.service >/dev/null
+fi
+
+echo '{"ok":true}'
+exit 0

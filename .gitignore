@@ -1,0 +1,22 @@
+# Build & package artifacts
+bin/
+build/
+dist/
+*.deb
+*.o
+*.a
+*.so
+mech-ethercat
+.env
+.env.*
+*.sqlite
+*.db
+
+# Sanitization & build artifact guards
+.cache/
+*.bak
+*-wal
+*-shm
+*.env
+.local_api_token
+.bob_api_token

@@ -1,0 +1,21 @@
+{
+  "package": "mech-ethercat",
+  "version": "0.2.2",
+  "role": "sidecar",
+  "architecture": "amd64",
+  "description": "User-space SOEM v1.4 CiA 402 EtherCAT Master Sidecar (Rtelligent ECR60 & Generic Drives)",
+  "systemd_unit": "mech-ethercat.service",
+  "exec_root": "/usr/lib/mech/mech-ethercat",
+  "cli_tools": [
+    "/usr/bin/mech-ethercat"
+  ],
+  "config_file": "/etc/mech/ethercat.conf",
+  "state_dir": "/var/lib/mech/mech-ethercat",
+  "owned_tag_prefixes": [
+    "MOTION.ECAT.",
+    "MOTION.AXIS"
+  ],
+  "read_tag_prefixes": [
+    "MOTION.AXIS"
+  ]
+}

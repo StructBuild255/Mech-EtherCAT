@@ -1,0 +1,38 @@
+#!/bin/sh
+export PATH="/usr/sbin:/usr/bin:/sbin:/bin"
+IFS="$(printf ' \t\n')"
+set -e
+
+case "$1" in
+  configure)
+    install -d -m 0750 /var/lib/mech/mech-ethercat
+    if [ -d /etc/sudoers.d ]; then
+      SUDO_TMP="/etc/sudoers.d/.mech-studio-ecat.tmp.$$"
+      cat > "$SUDO_TMP" <<'EOF'
+# Scoped Mech-Studio Hardware Patchbay -> EtherCAT config & discovery rule (FHS v1.2)
+# Granted strictly to dedicated user mech-studio (never group %mech!)
+mech-studio ALL=(root) NOPASSWD: /usr/lib/mech/mech-ethercat/libexec/apply-ethercat-conf *
+mech-studio ALL=(root) NOPASSWD: /usr/lib/mech/mech-ethercat/libexec/tune-ethercat-nic *
+mech-studio ALL=(root) NOPASSWD: /usr/lib/mech/mech-ethercat/mech-ethercat --discover-json
+EOF
+      chmod 0440 "$SUDO_TMP"
+      chown root:root "$SUDO_TMP" 2>/dev/null || true
+      if command -v visudo >/dev/null 2>&1 && visudo -cf "$SUDO_TMP" >/dev/null 2>&1; then
+        mv -f "$SUDO_TMP" /etc/sudoers.d/mech-studio-ecat
+      else
+        rm -f "$SUDO_TMP"
+        echo "[mech-ethercat] ERROR: visudo validation failed for /etc/sudoers.d/mech-studio-ecat" >&2
+        exit 1
+      fi
+    fi
+    if [ -x /usr/lib/mech/mech-ethercat/libexec/tune-ethercat-nic ]; then
+      /usr/lib/mech/mech-ethercat/libexec/tune-ethercat-nic /etc/mech/ethercat.conf >/dev/null 2>&1 || true
+    fi
+    if [ -d /run/systemd/system ]; then
+      systemctl daemon-reload >/dev/null 2>&1 || true
+      systemctl try-restart mech-ethercat.service >/dev/null 2>&1 || true
+    fi
+    ;;
+esac
+
+exit 0

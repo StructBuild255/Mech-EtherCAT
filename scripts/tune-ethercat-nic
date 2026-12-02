@@ -1,0 +1,150 @@
+#!/bin/sh
+# Best-effort OS NIC hardening for dedicated EtherCAT fieldbus port (FHS v1.2)
+# Prevents NetworkManager DHCP/IPv6 probing, PCIe/USB runtime PM sleep, and 802.3az EEE link drops.
+export PATH="/usr/sbin:/usr/bin:/sbin:/bin"
+IFS="$(printf ' \t\n')"
+set -u
+
+CONF_FILE="${1:-/etc/mech/ethercat.conf}"
+EXPLICIT_IFACE="${2:-}"
+
+if [ -n "$EXPLICIT_IFACE" ]; then
+    IFACE="$EXPLICIT_IFACE"
+else
+    [ -r "$CONF_FILE" ] || exit 0
+    IFACE="$(sed -n 's/^[[:space:]]*\(MECH_ECAT_IFACE\|IFACE\)[[:space:]]*=[[:space:]]*//p' "$CONF_FILE" | tail -n 1 | tr -d "\"'[:space:]")"
+fi
+
+case "$IFACE" in
+    ""|none|NONE|auto|AUTO|lo|*.*|wlan*|wlp*|wlo*|wlx*|wifi*|wwan*|wwp*|docker*|br*|veth*|virbr*|wg*|mech*|tun*|tap*|sit*|ip6tnl*|tailscale*|zt*|bond*|dummy*|can*)
+        exit 0
+        ;;
+esac
+
+IF_DIR="/sys/class/net/$IFACE"
+[ -d "$IF_DIR" ] || exit 0
+
+# Safety guards: refuse wireless, virtual, bridge/bond members, or VLAN trunks
+if [ -e "$IF_DIR/wireless" ] || [ -e "$IF_DIR/phy80211" ] || [ -e "$IF_DIR/bridge" ] || \
+   [ -e "$IF_DIR/tun_flags" ] || [ -e "$IF_DIR/master" ] || [ -e "$IF_DIR/brport" ] || \
+   [ ! -e "$IF_DIR/device" ]; then
+    exit 0
+fi
+
+for up in "$IF_DIR"/upper_*; do
+    if [ -e "$up" ]; then
+        echo "[mech-ethercat] WARN: Refusing OS EtherCAT NIC tuning on interface $IFACE with upper device" >&2
+        exit 0
+    fi
+done
+
+if [ -r /proc/net/vlan/config ]; then
+    if awk -F'|' 'NF >= 3 { gsub(/^[[:space:]]+|[[:space:]]+$/, "", $3); print $3 }' /proc/net/vlan/config | grep -Fxq "$IFACE"; then
+        echo "[mech-ethercat] WARN: Refusing OS EtherCAT NIC tuning on VLAN trunk interface $IFACE" >&2
+        exit 0
+    fi
+fi
+
+# Safety guard: never unmanage default-route (v4/v6) or IP-addressed management NICs
+if [ -r /proc/net/route ]; then
+    if awk '$2 == "00000000" { print $1 }' /proc/net/route | grep -Fxq "$IFACE"; then
+        echo "[mech-ethercat] WARN: Refusing OS EtherCAT NIC tuning on default-route interface $IFACE" >&2
+        exit 0
+    fi
+fi
+if [ -r /proc/net/ipv6_route ]; then
+    if awk '$1 == "00000000000000000000000000000000" && $2 == "00" { print $10 }' /proc/net/ipv6_route | grep -Fxq "$IFACE"; then
+        echo "[mech-ethercat] WARN: Refusing OS EtherCAT NIC tuning on IPv6 default-route interface $IFACE" >&2
+        exit 0
+    fi
+fi
+if [ -r /proc/net/if_inet6 ]; then
+    if awk 'tolower($4) != "20" { print $6 }' /proc/net/if_inet6 | grep -Fxq "$IFACE"; then
+        echo "[mech-ethercat] WARN: Refusing OS EtherCAT NIC tuning on IPv6-addressed interface $IFACE" >&2
+        exit 0
+    fi
+fi
+if command -v ip >/dev/null 2>&1; then
+    if [ -n "$(ip -4 -o addr show dev "$IFACE" 2>/dev/null)" ]; then
+        echo "[mech-ethercat] WARN: Refusing OS EtherCAT NIC tuning on IPv4-addressed interface $IFACE" >&2
+        exit 0
+    fi
+fi
+
+# 1. Mark EtherCAT port unmanaged in NetworkManager via per-NIC drop-in (safe on multi-NIC hosts)
+if [ -d /run/NetworkManager ] || command -v nmcli >/dev/null 2>&1; then
+    mkdir -p /run/NetworkManager/conf.d 2>/dev/null || true
+    SAFE_NM_IF="$(printf '%s' "$IFACE" | tr -cd 'A-Za-z0-9_-')"
+    cat > "/run/NetworkManager/conf.d/99-mech-ecat-${SAFE_NM_IF}.conf" 2>/dev/null <<EOF || true
+[keyfile]
+unmanaged-devices=interface-name:${IFACE}
+EOF
+    if command -v nmcli >/dev/null 2>&1; then
+        nmcli general reload conf >/dev/null 2>&1 || true
+        nmcli device set "$IFACE" managed no >/dev/null 2>&1 || true
+    fi
+fi
+
+# 2. Disable kernel IPv6 stack on dedicated EtherCAT L2 port (stops ICMPv6 RS/MLD multicast noise)
+if [ -w "/proc/sys/net/ipv6/conf/$IFACE/disable_ipv6" ]; then
+    CUR_V6="$(cat "/proc/sys/net/ipv6/conf/$IFACE/disable_ipv6" 2>/dev/null || echo 0)"
+    if [ "$CUR_V6" != "1" ]; then
+        printf '1\n' > "/proc/sys/net/ipv6/conf/$IFACE/disable_ipv6" 2>/dev/null || true
+    fi
+fi
+
+# 3. Disable PCIe/USB NIC runtime power-management autosuspend (check device & USB parent)
+for pm in "$IF_DIR/device/power/control" "$IF_DIR/device/../power/control"; do
+    if [ -w "$pm" ]; then
+        printf 'on\n' > "$pm" 2>/dev/null || true
+    fi
+done
+
+# 4. Ensure L2 administrative UP state before checking/applying PHY parameters
+if command -v ip >/dev/null 2>&1; then
+    ip link set dev "$IFACE" up >/dev/null 2>&1 || true
+fi
+
+# 5. Idempotent ethtool hardening (check-before-set so igb/e1000e never resets if already tuned):
+#    - Disable 802.3az Energy-Efficient Ethernet (EEE LPI causes 100BASE-TX PHY carrier drops)
+#    - Disable 802.3x Pause Flow Control (RX/TX pause off)
+#    - Disable stateless L2/L4 offloads (TSO/GSO/GRO/VLAN)
+LINK_RESET=0
+if command -v ethtool >/dev/null 2>&1; then
+    EEE_OUT="$(ethtool --show-eee "$IFACE" 2>/dev/null || true)"
+    if [ -n "$EEE_OUT" ] && ! printf '%s\n' "$EEE_OUT" | grep -Eiq 'EEE status:[[:space:]]*(disabled|not supported)'; then
+        if ethtool --set-eee "$IFACE" eee off >/dev/null 2>&1; then
+            LINK_RESET=1
+        fi
+    fi
+
+    PAUSE_OUT="$(ethtool -a "$IFACE" 2>/dev/null || true)"
+    if printf '%s\n' "$PAUSE_OUT" | grep -Eiq '^(Autonegotiate|RX|TX):[[:space:]]*on'; then
+        if ethtool -A "$IFACE" autoneg off rx off tx off >/dev/null 2>&1 || \
+           ethtool -A "$IFACE" rx off tx off >/dev/null 2>&1; then
+            LINK_RESET=1
+        fi
+    fi
+
+    OFFLOAD_OUT="$(ethtool -k "$IFACE" 2>/dev/null || true)"
+    if printf '%s\n' "$OFFLOAD_OUT" | grep -Eq '^(tcp-segmentation-offload|generic-segmentation-offload|generic-receive-offload|rx-vlan-offload|tx-vlan-offload):[[:space:]]*on'; then
+        ethtool -K "$IFACE" tso off gso off gro off rxvlan off txvlan off >/dev/null 2>&1 || {
+            for feat in tso gso gro rxvlan txvlan; do
+                ethtool -K "$IFACE" "$feat" off >/dev/null 2>&1 || true
+            done
+        }
+    fi
+fi
+
+# 6. If PHY autoneg/EEE/pause parameters changed, wait up to 2.5s for 100BASE-TX carrier settle
+if [ "$LINK_RESET" -eq 1 ] && [ -r "$IF_DIR/carrier" ]; then
+    WAIT_TICKS=0
+    while [ "$WAIT_TICKS" -lt 25 ]; do
+        CAR_VAL="$(cat "$IF_DIR/carrier" 2>/dev/null || echo 0)"
+        [ "$CAR_VAL" = "1" ] && break
+        sleep 0.1 2>/dev/null || sleep 1
+        WAIT_TICKS=$((WAIT_TICKS + 1))
+    done
+fi
+
+exit 0

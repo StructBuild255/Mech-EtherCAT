@@ -1,0 +1,12 @@
+Package: mech-ethercat
+Version: @VERSION@
+Section: electronics
+Priority: optional
+Architecture: @ARCH@
+Maintainer: StructBuild255 <StructBuild255@users.noreply.github.com>
+Depends: libc6, iproute2, ethtool
+Homepage: https://github.com/StructBuild255/Mech-EtherCAT
+Description: Mech-EtherCAT User-Space CiA 402 Master Sidecar (v1.2 FHS)
+ Deterministic SCHED_FIFO 1 kHz user-space EtherCAT master sidecar statically
+ embedding SOEM v1.4.0. Drives Rtelligent ECR60 and generic CiA 402 servos/steppers
+ (PV, PP, CSP, HM) across Mech-Studio's lock-free /dev/shm/mech_gvl v3 backplane.

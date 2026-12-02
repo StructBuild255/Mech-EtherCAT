@@ -1,0 +1,31 @@
+[Unit]
+Description=Mech-EtherCAT Real-Time CiA 402 Master Sidecar (SOEM v1.4, FHS v1.2)
+After=network-online.target mech-studio.service
+Wants=network-online.target mech-studio.service
+ConditionFileNotEmpty=/etc/mech/ethercat.conf
+
+[Service]
+Type=simple
+User=root
+Group=root
+WorkingDirectory=/usr/lib/mech/mech-ethercat
+EnvironmentFile=-/etc/mech/ethercat.conf
+ExecStartPre=+/usr/lib/mech/mech-ethercat/libexec/tune-ethercat-nic /etc/mech/ethercat.conf
+ExecStart=/usr/lib/mech/mech-ethercat/mech-ethercat --config /etc/mech/ethercat.conf
+Restart=on-failure
+RestartSec=3
+LimitMEMLOCK=infinity
+LimitRTPRIO=95
+AmbientCapabilities=CAP_NET_RAW CAP_NET_ADMIN CAP_SYS_NICE CAP_IPC_LOCK
+CapabilityBoundingSet=CAP_NET_RAW CAP_NET_ADMIN CAP_SYS_NICE CAP_IPC_LOCK CAP_DAC_OVERRIDE
+NoNewPrivileges=true
+PrivateTmp=true
+ProtectSystem=strict
+RuntimeDirectory=mech/hardware.d
+ReadWritePaths=/var/lib/mech/mech-ethercat /dev/shm /run/mech
+StandardOutput=journal
+StandardError=journal
+SyslogIdentifier=mech-ethercat
+
+[Install]
+WantedBy=multi-user.target
